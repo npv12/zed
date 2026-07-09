@@ -2,8 +2,8 @@ use crate::{
     branch_diff::BranchDiff,
     diff_multibuffer::DiffMultibuffer,
     git_panel::{GitPanel, GitPanelAddon, GitStatusEntry},
-    staged_diff::StagedDiff,
-    unstaged_diff::UnstagedDiff,
+    staged_diff::StagedDiffHunkRenderer,
+    unstaged_diff::UnstagedDiffHunkRenderer,
 };
 use anyhow::{Context as _, Result};
 use buffer_diff::DiffHunkSecondaryStatus;
@@ -77,7 +77,7 @@ impl ProjectDiff {
     pub(crate) fn register(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
         workspace.register_action(Self::deploy);
         workspace.register_action(|workspace, _: &DiffHead, window, cx| {
-            Self::deploy_at(workspace, None, window, cx);
+            Self::deploy_with_base(workspace, DiffBase::Head, window, cx);
         });
         workspace.register_action(|workspace, _: &ToggleDiffBase, _window, cx| {
             settings::update_settings_file(
@@ -94,17 +94,17 @@ impl ProjectDiff {
         });
         workspace.register_action(
             |workspace, _: &git_actions::ViewUncommittedChanges, window, cx| {
-                Self::deploy_at(workspace, None, window, cx);
+                Self::deploy_with_base(workspace, DiffBase::Head, window, cx);
             },
         );
         workspace.register_action(
             |workspace, _: &git_actions::ViewUnstagedChanges, window, cx| {
-                UnstagedDiff::deploy_at(workspace, None, window, cx);
+                Self::deploy_with_base(workspace, DiffBase::Index, window, cx);
             },
         );
         workspace.register_action(
             |workspace, _: &git_actions::ViewStagedChanges, window, cx| {
-                StagedDiff::deploy_at(workspace, None, window, cx);
+                Self::deploy_with_base(workspace, DiffBase::Staged, window, cx);
             },
         );
         workspace.register_action(|workspace, _: &Add, window, cx| {
@@ -184,6 +184,20 @@ impl ProjectDiff {
         }
     }
 
+    fn deploy_with_base(
+        workspace: &mut Workspace,
+        base: DiffBase,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        Self::deploy_at(workspace, None, window, cx);
+        if let Some(project_diff) = workspace.active_item_as::<Self>(cx) {
+            project_diff.update(cx, |project_diff, cx| {
+                project_diff.set_diff_base(base, None, window, cx);
+            });
+        }
+    }
+
     pub fn autoscroll(&self, cx: &mut Context<Self>) {
         self.diff.update(cx, |diff, cx| diff.autoscroll(cx));
     }
@@ -255,6 +269,44 @@ impl ProjectDiff {
 
     pub fn diff_base<'a>(&'a self, cx: &'a App) -> &'a DiffBase {
         self.diff.read(cx).diff_base(cx)
+    }
+
+    pub fn set_diff_base(
+        &mut self,
+        base: DiffBase,
+        entry: Option<GitStatusEntry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.diff.read(cx).diff_base(cx) == &base {
+            if let Some(entry) = entry {
+                self.move_to_entry(entry, window, cx);
+            }
+            return;
+        }
+
+        let renderer: Option<Arc<dyn editor::DiffHunkRenderer>> = match &base {
+            DiffBase::Staged => Some(Arc::new(StagedDiffHunkRenderer)),
+            DiffBase::Index => Some(Arc::new(UnstagedDiffHunkRenderer)),
+            _ => Some(Arc::new(DefaultDiffHunkRenderer)),
+        };
+        let empty_label = match &base {
+            DiffBase::Staged => "No staged changes",
+            DiffBase::Index => "No unstaged changes",
+            DiffBase::Merge { .. } => "No branch changes",
+            DiffBase::Head => "No uncommitted changes",
+        };
+        let read_only = base == DiffBase::Staged;
+        self.diff.update(cx, |diff, cx| {
+            diff.set_diff_base(base, entry, cx);
+            diff.set_empty_label(empty_label, cx);
+            diff.editor().update(cx, |editor, cx| {
+                editor.set_diff_hunk_renderer(renderer, cx);
+                editor.rhs_editor().update(cx, |editor, _cx| {
+                    editor.set_read_only(read_only);
+                });
+            });
+        });
     }
 
     pub(crate) fn repo(&self, cx: &App) -> Option<Entity<Repository>> {
@@ -405,8 +457,13 @@ impl Item for ProjectDiff {
         Some(self.tab_content_text(0, cx))
     }
 
-    fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
-        "Uncommitted Changes".into()
+    fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
+        match self.diff_base(cx) {
+            DiffBase::Head => "Uncommitted Changes".into(),
+            DiffBase::Staged => "Staged Changes".into(),
+            DiffBase::Index => "Unstaged Changes".into(),
+            DiffBase::Merge { .. } => "Branch Changes".into(),
+        }
     }
 
     fn telemetry_event_text(&self) -> Option<&'static str> {
@@ -455,8 +512,11 @@ impl Item for ProjectDiff {
         let Some(workspace) = self.workspace.upgrade() else {
             return Task::ready(None);
         };
+        let base = self.diff_base(cx).clone();
         Task::ready(Some(cx.new(|cx| {
-            ProjectDiff::new(self.project.clone(), workspace, window, cx)
+            let mut project_diff = ProjectDiff::new(self.project.clone(), workspace, window, cx);
+            project_diff.set_diff_base(base, None, window, cx);
+            project_diff
         })))
     }
 
@@ -779,6 +839,7 @@ impl Render for ProjectDiffToolbar {
 
         let (additions, deletions) = project_diff.read(cx).calculate_changed_lines(cx);
         let is_multibuffer_empty = project_diff.read(cx).multibuffer(cx).read(cx).is_empty();
+        let diff_base = project_diff.read(cx).diff_base(cx).clone();
 
         let stage_all_button_width = rems(5.);
 
@@ -831,49 +892,57 @@ impl Render for ProjectDiffToolbar {
             .child(
                 h_group_sm()
                     .when(button_states.selection, |this| {
-                        this.child(
-                            Button::new("stage", "Toggle Staged")
-                                .tooltip(Tooltip::for_action_title_in(
-                                    "Toggle Staged",
-                                    &ToggleStaged,
-                                    &focus_handle,
-                                ))
-                                .disabled(!button_states.stage && !button_states.unstage)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.dispatch_action(&ToggleStaged, window, cx)
-                                })),
-                        )
+                        this.when(diff_base == DiffBase::Head, |this| {
+                            this.child(
+                                Button::new("stage", "Toggle Staged")
+                                    .tooltip(Tooltip::for_action_title_in(
+                                        "Toggle Staged",
+                                        &ToggleStaged,
+                                        &focus_handle,
+                                    ))
+                                    .disabled(!button_states.stage && !button_states.unstage)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.dispatch_action(&ToggleStaged, window, cx)
+                                    })),
+                            )
+                        })
                     })
                     .when(!button_states.selection, |this| {
-                        this.child(
-                            Button::new("stage", "Stage")
-                                .disabled(!button_states.stage)
-                                .tooltip(Tooltip::for_action_title_in(
-                                    "Stage and Go to Next Hunk",
-                                    &StageAndNext,
-                                    &focus_handle,
-                                ))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.dispatch_action(&StageAndNext, window, cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("unstage", "Unstage")
-                                .disabled(!button_states.unstage)
-                                .tooltip(Tooltip::for_action_title_in(
-                                    "Unstage and Go to Next Hunk",
-                                    &UnstageAndNext,
-                                    &focus_handle,
-                                ))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.dispatch_action(&UnstageAndNext, window, cx)
-                                })),
-                        )
+                        this.when(diff_base != DiffBase::Staged, |this| {
+                            this.child(
+                                Button::new("stage", "Stage")
+                                    .disabled(!button_states.stage)
+                                    .tooltip(Tooltip::for_action_title_in(
+                                        "Stage and Go to Next Hunk",
+                                        &StageAndNext,
+                                        &focus_handle,
+                                    ))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.dispatch_action(&StageAndNext, window, cx)
+                                    })),
+                            )
+                        })
+                        .when(diff_base != DiffBase::Index, |this| {
+                            this.child(
+                                Button::new("unstage", "Unstage")
+                                    .disabled(!button_states.unstage)
+                                    .tooltip(Tooltip::for_action_title_in(
+                                        "Unstage and Go to Next Hunk",
+                                        &UnstageAndNext,
+                                        &focus_handle,
+                                    ))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.dispatch_action(&UnstageAndNext, window, cx)
+                                    })),
+                            )
+                        })
                     }),
             )
             .child(Divider::vertical())
             .when(
-                button_states.unstage_all && !button_states.stage_all,
+                button_states.unstage_all
+                    && !button_states.stage_all
+                    && diff_base != DiffBase::Index,
                 |this| {
                     this.child(
                         Button::new("unstage-all", "Unstage All")
@@ -890,7 +959,8 @@ impl Render for ProjectDiffToolbar {
                 },
             )
             .when(
-                !button_states.unstage_all || button_states.stage_all,
+                (!button_states.unstage_all || button_states.stage_all)
+                    && diff_base != DiffBase::Staged,
                 |this| {
                     this.child(
                         Button::new("stage-all", "Stage All")
@@ -1515,22 +1585,17 @@ mod tests {
         });
         cx.run_until_parked();
 
+        // ViewUnstagedChanges now reuses the same ProjectDiff tab, swapping the base.
         let unstaged_item = workspace.update(cx, |workspace, cx| {
-            workspace.active_item_as::<UnstagedDiff>(cx).unwrap()
+            workspace.active_item_as::<ProjectDiff>(cx).unwrap()
         });
-        assert_ne!(diff_item.entity_id(), unstaged_item.entity_id());
-        let unstaged_editor = workspace.update(cx, |workspace, cx| {
-            let active_item = workspace.active_item(cx).unwrap();
-            assert_eq!(active_item.tab_content_text(0, cx), "Unstaged Changes");
-            active_item
-                .act_as::<DiffMultibuffer>(cx)
-                .unwrap()
-                .read(cx)
-                .editor()
-                .read(cx)
-                .rhs_editor()
-                .clone()
-        });
+        assert_eq!(diff_item.entity_id(), unstaged_item.entity_id());
+        assert_eq!(
+            unstaged_item.read_with(cx, |diff, cx| diff.tab_content_text(0, cx)),
+            "Unstaged Changes"
+        );
+        let unstaged_editor =
+            unstaged_item.read_with(cx, |diff, cx| diff.editor(cx).read(cx).rhs_editor().clone());
         assert_eq!(
             unstaged_editor.read_with(cx, |editor, cx| {
                 let snapshot = editor.buffer().read(cx).snapshot(cx);
@@ -1578,19 +1643,17 @@ mod tests {
         });
         cx.run_until_parked();
 
-        let staged_editor = workspace.update(cx, |workspace, cx| {
-            workspace.active_item_as::<StagedDiff>(cx).unwrap();
-            let active_item = workspace.active_item(cx).unwrap();
-            assert_eq!(active_item.tab_content_text(0, cx), "Staged Changes");
-            active_item
-                .act_as::<DiffMultibuffer>(cx)
-                .unwrap()
-                .read(cx)
-                .editor()
-                .read(cx)
-                .rhs_editor()
-                .clone()
+        // ViewStagedChanges now reuses the same ProjectDiff tab, swapping the base.
+        let staged_item = workspace.update(cx, |workspace, cx| {
+            workspace.active_item_as::<ProjectDiff>(cx).unwrap()
         });
+        assert_eq!(diff_item.entity_id(), staged_item.entity_id());
+        assert_eq!(
+            staged_item.read_with(cx, |diff, cx| diff.tab_content_text(0, cx)),
+            "Staged Changes"
+        );
+        let staged_editor =
+            staged_item.read_with(cx, |diff, cx| diff.editor(cx).read(cx).rhs_editor().clone());
         assert_eq!(
             staged_editor.read_with(cx, |editor, cx| {
                 let snapshot = editor.buffer().read(cx).snapshot(cx);
