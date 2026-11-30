@@ -470,11 +470,18 @@ impl UserMessage {
                             )
                             .ok();
                         }
-                        MentionUri::GitDiff { base_ref } => {
+                        MentionUri::GitDiff {
+                            base_ref,
+                            diff_base,
+                        } => {
+                            let label = match diff_base {
+                                Some(diff_base) => format!("{} changes", diff_base.label()),
+                                None => format!("Branch diff against {base_ref}"),
+                            };
                             write!(
                                 &mut diffs_context,
-                                "\nBranch diff against {}:\n{}",
-                                base_ref,
+                                "\n{}:\n{}",
+                                label,
                                 MarkdownCodeBlock {
                                     tag: "diff",
                                     text: content

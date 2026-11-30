@@ -1576,6 +1576,7 @@ impl MessageEditor {
                 cx.update(|window, cx| {
                     let mention_uri = MentionUri::GitDiff {
                         base_ref: base_ref.to_string(),
+                        diff_base: None,
                     };
                     let mention_text = mention_uri.as_link().to_string();
 
@@ -1613,7 +1614,7 @@ impl MessageEditor {
                     drop(tx);
 
                     let confirm_task = mention_set.update(cx, |mention_set, cx| {
-                        mention_set.confirm_mention_for_git_diff(base_ref, cx)
+                        mention_set.confirm_mention_for_git_diff(base_ref, None, cx)
                     });
 
                     let mention_task = cx

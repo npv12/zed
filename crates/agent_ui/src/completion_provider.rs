@@ -843,6 +843,7 @@ impl PromptCompletionProvider {
     ) -> Completion {
         let uri = MentionUri::GitDiff {
             base_ref: base_ref.to_string(),
+            diff_base: None,
         };
         let crease_text: SharedString = format!("Branch Diff (vs {})", base_ref).into();
         let display_text = format!("@{}", crease_text);

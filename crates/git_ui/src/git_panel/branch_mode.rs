@@ -2,8 +2,25 @@ use super::*;
 use futures::future::{FutureExt as _, Shared};
 use settings::GitDiffBaseSetting;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UncommittedScope {
+    All,
+    Staged,
+    Unstaged,
+}
+
+impl UncommittedScope {
+    fn label(self) -> &'static str {
+        match self {
+            UncommittedScope::All => "Uncommitted",
+            UncommittedScope::Staged => "Staged",
+            UncommittedScope::Unstaged => "Unstaged",
+        }
+    }
+}
+
 pub(super) enum ChangesMode {
-    Uncommitted,
+    Uncommitted(UncommittedScope),
     /// `None` until a base is known. The list only exists in branch mode, so
     /// the panel runs no tree diffs otherwise.
     Branch(Option<BranchList>),
@@ -134,7 +151,15 @@ impl GitPanel {
     pub(super) fn branch_list(&self) -> Option<&Entity<DiffBufferList>> {
         match &self.changes_mode {
             ChangesMode::Branch(Some(branch_list)) => Some(&branch_list.list),
-            ChangesMode::Uncommitted | ChangesMode::Branch(None) => None,
+            ChangesMode::Uncommitted(_) | ChangesMode::Branch(None) => None,
+        }
+    }
+
+    /// `None` in branch mode, where the list has a single section.
+    pub(super) fn uncommitted_scope(&self) -> Option<UncommittedScope> {
+        match self.changes_mode {
+            ChangesMode::Uncommitted(scope) => Some(scope),
+            ChangesMode::Branch(_) => None,
         }
     }
 
@@ -147,17 +172,24 @@ impl GitPanel {
         self.changes_mode_changed(window, cx);
     }
 
-    pub(super) fn enter_uncommitted_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn enter_uncommitted_mode(
+        &mut self,
+        scope: UncommittedScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // A request waiting on the lookup usually leaves the panel in
         // uncommitted mode, so this drops it before the early return.
         self.cancel_pending_branch_changes();
-        if !self.is_branch_mode() {
+        if self.uncommitted_scope() == Some(scope) {
             return;
         }
-        self.changes_mode = ChangesMode::Uncommitted;
-        // The next switch to branch mode starts again from the active tab or
-        // the default branch, rather than from a base picked long ago.
-        self.branch_base.picked = None;
+        if self.is_branch_mode() {
+            // The next switch to branch mode starts again from the active tab
+            // or the default branch, rather than from a base picked long ago.
+            self.branch_base.picked = None;
+        }
+        self.changes_mode = ChangesMode::Uncommitted(scope);
         self.changes_mode_changed(window, cx);
     }
 
@@ -385,7 +417,7 @@ impl GitPanel {
         cx: &mut Context<Self>,
     ) {
         self.set_active_tab(GitPanelTab::Changes, window, cx);
-        self.enter_uncommitted_mode(window, cx);
+        self.enter_uncommitted_mode(UncommittedScope::All, window, cx);
     }
 
     /// Branch names don't carry over between repositories, so switching
@@ -703,15 +735,13 @@ impl GitPanel {
     }
 
     pub(super) fn render_changes_mode_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let label: SharedString = match (self.is_branch_mode(), self.branch_base.effective()) {
-            (true, Some(base_ref)) => format!("Since {base_ref}").into(),
-            (true, None) => "Branch Changes".into(),
-            (false, _) => "Uncommitted".into(),
+        let label = match self.uncommitted_scope() {
+            Some(scope) => scope.label(),
+            None => "Branch",
         };
         let panel = cx.weak_entity();
 
         PopoverMenu::new("git-panel-changes-mode")
-            .with_handle(self.changes_mode_menu_handle.clone())
             .trigger_with_tooltip(
                 Button::new("git-panel-changes-mode-trigger", label)
                     .label_size(LabelSize::Small)
@@ -731,103 +761,111 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<ContextMenu> {
-        let is_branch_mode = panel
-            .read_with(cx, |panel, _| panel.is_branch_mode())
-            .unwrap_or(false);
         let list_focus_handle = panel
             .read_with(cx, |panel, _| panel.list_focus_handle.clone())
             .ok();
+        let current_scope = panel
+            .read_with(cx, |panel, _| panel.uncommitted_scope())
+            .ok()
+            .flatten();
         ContextMenu::build(window, cx, move |menu, _, cx| {
-            // The check goes at the end so "Uncommitted" lines up with the
-            // submenu trigger, which has no check slot.
-            menu.parent_key_context(Self::list_key_context(GitPanelTab::Changes, cx))
+            let menu = menu
+                .parent_key_context(Self::list_key_context(GitPanelTab::Changes, cx))
                 .isolate_submenu_key_context()
                 .when_some(list_focus_handle, |menu, list_focus_handle| {
                     menu.context(list_focus_handle)
-                })
-                .toggleable_entry(
-                    "Uncommitted",
-                    !is_branch_mode,
+                });
+            let menu = [
+                UncommittedScope::All,
+                UncommittedScope::Staged,
+                UncommittedScope::Unstaged,
+            ]
+            .into_iter()
+            .fold(menu, |menu, scope| {
+                let action =
+                    (scope == UncommittedScope::All).then(|| ShowUncommittedChanges.boxed_clone());
+                menu.toggleable_entry(
+                    scope.label(),
+                    current_scope == Some(scope),
                     IconPosition::End,
-                    Some(ShowUncommittedChanges.boxed_clone()),
+                    action,
                     {
                         let panel = panel.clone();
                         move |window, cx| {
                             panel
                                 .update(cx, |panel, cx| {
-                                    panel.enter_uncommitted_mode(window, cx);
+                                    panel.enter_uncommitted_mode(scope, window, cx);
                                 })
                                 .ok();
                         }
                     },
                 )
-                .submenu("Compare Against Base", move |menu, window, cx| {
-                    Self::compare_against_base_submenu(menu, panel.clone(), window, cx)
-                })
+            });
+            menu.toggleable_entry(
+                "Branch",
+                current_scope.is_none(),
+                IconPosition::End,
+                Some(ShowBranchChanges.boxed_clone()),
+                move |window, cx| {
+                    panel
+                        .update(cx, |panel, cx| {
+                            // Showing branch changes again would re-adopt the
+                            // active tab's base over one picked in the panel.
+                            if !panel.is_branch_mode() {
+                                panel.show_branch_changes(&ShowBranchChanges, window, cx);
+                            }
+                        })
+                        .ok();
+                },
+            )
         })
     }
 
-    fn compare_against_base_submenu(
-        menu: ContextMenu,
-        panel: WeakEntity<GitPanel>,
-        window: &mut Window,
-        cx: &mut Context<ContextMenu>,
-    ) -> ContextMenu {
-        let Ok((workspace, repository, selected_branch, menu_handle)) =
-            panel.update(cx, |panel, _| {
-                // The user is choosing the base now, so a waiting request shouldn't.
-                panel.cancel_pending_branch_changes();
-                (
-                    panel.workspace.clone(),
-                    panel.active_repository.clone(),
-                    panel.branch_base.effective(),
-                    panel.changes_mode_menu_handle.clone(),
-                )
-            })
-        else {
-            return menu;
+    pub(super) fn render_branch_base_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected_base = self.branch_base.effective();
+        let label: SharedString = match &selected_base {
+            Some(base_ref) => format!("Base: {base_ref}").into(),
+            None if self.branch_base.is_resolving() => "Base: …".into(),
+            None => "Pick Base".into(),
         };
-        let picked = Arc::new(AtomicBool::new(false));
-        let on_select: branch_picker::SelectBranchCallback = Arc::new({
-            let picked = picked.clone();
-            let show_branch_changes_since = Self::on_base_picked(
-                panel,
-                ShowBranchChangesRequest {
-                    from_empty_state: false,
-                },
-            );
-            move |branch: Branch, window: &mut Window, cx: &mut App| {
-                picked.store(true, Ordering::Relaxed);
-                show_branch_changes_since(branch, window, cx);
-            }
-        });
-        let branch_list = cx.new(|cx| {
-            branch_picker::select_embedded(
-                workspace,
-                repository,
-                selected_branch,
-                on_select,
-                window,
-                cx,
+        let workspace = self.workspace.clone();
+        let repository = self.active_repository.clone();
+        let panel = cx.weak_entity();
+
+        PopoverMenu::new("git-panel-branch-base-picker")
+            .menu(move |window, cx| {
+                // The picker replaces the waiting request's choice of base.
+                panel
+                    .update(cx, |panel, _| panel.cancel_pending_branch_changes())
+                    .ok();
+                let on_select: branch_picker::SelectBranchCallback =
+                    Arc::new(Self::on_base_picked(
+                        panel.clone(),
+                        ShowBranchChangesRequest {
+                            from_empty_state: false,
+                        },
+                    ));
+                Some(branch_picker::select_popover(
+                    workspace.clone(),
+                    repository.clone(),
+                    selected_base.clone(),
+                    on_select,
+                    window,
+                    cx,
+                ))
+            })
+            .trigger_with_tooltip(
+                Button::new("git-panel-branch-base-trigger", label)
+                    .label_size(LabelSize::Small)
+                    .color(Color::Muted)
+                    .end_icon(
+                        Icon::new(IconName::ChevronDown)
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
+                    ),
+                Tooltip::text("Select Base Branch"),
             )
-        });
-
-        cx.subscribe_in(
-            &branch_list,
-            window,
-            move |menu, _, _: &DismissEvent, window, cx| {
-                if picked.load(Ordering::Relaxed) {
-                    menu_handle.hide(cx);
-                } else {
-                    menu.select_submenu_parent(&menu::SelectParent, window, cx);
-                }
-            },
-        )
-        .detach();
-
-        let picker_focus_handle = branch_list.focus_handle(cx);
-        menu.embedded_view(branch_list)
-            .focus_content(picker_focus_handle)
+            .anchor(Anchor::TopLeft)
     }
 
     pub(super) fn render_no_branch_changes_ui(&self, cx: &Context<Self>) -> AnyElement {
