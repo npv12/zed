@@ -1,5 +1,5 @@
 use crate::diagnostics::{DiagnosticsOptions, codeblock_fence_for_path, collect_diagnostics};
-use acp_thread::{MentionUri, selection_name};
+use acp_thread::{GitDiffBase, MentionUri, selection_name};
 use agent::{ThreadStore, outline};
 use agent_client_protocol::v2::schema as acp;
 use agent_servers::{AgentServer, AgentServerDelegate};
@@ -155,9 +155,10 @@ impl MentionSet {
                 include_errors,
                 include_warnings,
             } => self.confirm_mention_for_diagnostics(include_errors, include_warnings, cx),
-            MentionUri::GitDiff { base_ref } => {
-                self.confirm_mention_for_git_diff(base_ref.into(), cx)
-            }
+            MentionUri::GitDiff {
+                base_ref,
+                diff_base,
+            } => self.confirm_mention_for_git_diff(base_ref.into(), diff_base, cx),
             MentionUri::Selection {
                 abs_path: Some(abs_path),
                 line_range,
@@ -339,9 +340,10 @@ impl MentionSet {
                 debug_panic!("unexpected terminal URI");
                 Task::ready(Err(anyhow!("unexpected terminal URI")))
             }
-            MentionUri::GitDiff { base_ref } => {
-                self.confirm_mention_for_git_diff(base_ref.into(), cx)
-            }
+            MentionUri::GitDiff {
+                base_ref,
+                diff_base,
+            } => self.confirm_mention_for_git_diff(base_ref.into(), diff_base, cx),
             MentionUri::MergeConflict { .. } => {
                 debug_panic!("unexpected merge conflict URI");
                 Task::ready(Err(anyhow!("unexpected merge conflict URI")))
@@ -694,6 +696,7 @@ impl MentionSet {
     pub fn confirm_mention_for_git_diff(
         &self,
         base_ref: SharedString,
+        diff_base: Option<GitDiffBase>,
         cx: &mut Context<Self>,
     ) -> Task<Result<Mention>> {
         let Some(project) = self.project.upgrade() else {
@@ -704,18 +707,26 @@ impl MentionSet {
             return Task::ready(Err(anyhow!("no active repository")));
         };
 
-        let diff_receiver = repo.update(cx, |repo, cx| {
-            repo.diff(
-                git::repository::DiffType::MergeBase { base_ref: base_ref },
-                cx,
-            )
-        });
+        let diff_type = match diff_base {
+            None => git::repository::DiffType::MergeBase { base_ref },
+            // Same output as `git diff HEAD`, which has no diff type of its own.
+            Some(GitDiffBase::Uncommitted) => git::repository::DiffType::MergeBase {
+                base_ref: "HEAD".into(),
+            },
+            Some(GitDiffBase::Staged) => git::repository::DiffType::HeadToIndex,
+            Some(GitDiffBase::Unstaged) => git::repository::DiffType::HeadToWorktree,
+        };
+        let diff_receiver = repo.update(cx, |repo, cx| repo.diff(diff_type, cx));
+        let empty_message = match diff_base {
+            None => "No changes found in branch diff.",
+            Some(_) => "No changes found in the diff.",
+        };
 
         cx.spawn(async move |_, _| {
             let diff_text = diff_receiver.await??;
             if diff_text.is_empty() {
                 Ok(Mention::Text {
-                    content: "No changes found in branch diff.".into(),
+                    content: empty_message.into(),
                     tracked_buffers: Vec::new(),
                 })
             } else {

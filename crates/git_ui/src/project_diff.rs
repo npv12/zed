@@ -5,13 +5,16 @@ use crate::{
     staged_diff::StagedDiffHunkRenderer,
     unstaged_diff::UnstagedDiffHunkRenderer,
 };
+use agent_settings::AgentSettings;
 use anyhow::{Context as _, Result};
 use buffer_diff::DiffHunkSecondaryStatus;
 use editor::{
     DefaultDiffHunkRenderer, Editor, EditorEvent, SplittableEditor,
     actions::{GoToHunk, GoToPreviousHunk, SendReviewToAgent},
 };
-use git::{Commit, StageAll, StageAndNext, ToggleStaged, UnstageAll, UnstageAndNext};
+use git::{
+    Commit, StageAll, StageAndNext, ToggleStaged, UnstageAll, UnstageAndNext, repository::DiffType,
+};
 use gpui::{
     Action, App, AppContext as _, Entity, EventEmitter, FocusHandle, Focusable, Render,
     Subscription, Task, WeakEntity, actions,
@@ -27,7 +30,7 @@ use project::{
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
-use settings::GitDiffBaseSetting;
+use settings::{GitDiffBaseSetting, Settings};
 use std::any::{Any, TypeId};
 use std::sync::Arc;
 use ui::{ContextMenu, DiffStat, Divider, DropdownMenu, DropdownStyle, Tooltip, prelude::*};
@@ -35,9 +38,10 @@ use workspace::{
     ItemNavHistory, SerializableItem, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView,
     Workspace,
     item::{Item, ItemEvent, ItemHandle, SaveOptions},
+    notifications::NotifyTaskExt,
     searchable::SearchableItemHandle,
 };
-use zed_actions::git as git_actions;
+use zed_actions::{agent as agent_actions, git as git_actions};
 
 actions!(
     git,
@@ -52,7 +56,7 @@ actions!(
         ToggleDiffBase,
         /// Adds files to the git staging area.
         Add,
-        /// Opens a new agent thread with the branch diff for review.
+        /// Opens a new agent thread with the diff for review.
         ReviewDiff,
         /// Compare with a specific branch
         CompareWithBranch,
@@ -333,6 +337,81 @@ impl ProjectDiff {
             .update(cx, |diff, cx| diff.move_to_beginning(window, cx));
     }
 
+    /// Reviews the saved, tracked changes git reports; untracked files and
+    /// unsaved edits shown in the view aren't part of the patch.
+    fn review_diff(&mut self, _: &ReviewDiff, window: &mut Window, cx: &mut Context<Self>) {
+        if !AgentSettings::get_global(cx).enabled(cx) {
+            return;
+        }
+        let (diff_type, diff_base) = match self.diff_base(cx) {
+            // Same output as `git diff HEAD`. A diff type of its own would be
+            // misread by older collab hosts and remote servers.
+            DiffBase::Head => (
+                DiffType::MergeBase {
+                    base_ref: "HEAD".into(),
+                },
+                agent_actions::ReviewDiffBase::Uncommitted,
+            ),
+            DiffBase::Staged => (DiffType::HeadToIndex, agent_actions::ReviewDiffBase::Staged),
+            // `HeadToWorktree` runs a plain `git diff`, so it holds only the
+            // unstaged changes.
+            DiffBase::Index => (
+                DiffType::HeadToWorktree,
+                agent_actions::ReviewDiffBase::Unstaged,
+            ),
+            DiffBase::Merge { .. } => return,
+        };
+        let Some(repo) = self.repo(cx) else {
+            return;
+        };
+        if diff_base == agent_actions::ReviewDiffBase::Uncommitted
+            && repo.read(cx).head_commit.is_none()
+        {
+            let workspace = self.workspace.clone();
+            Task::ready(Err::<(), _>(anyhow::anyhow!(
+                "There are no commits yet. Review the staged changes instead."
+            )))
+            .detach_and_notify_err(workspace, window, cx);
+            return;
+        }
+
+        let diff_receiver = repo.update(cx, |repo, cx| repo.diff(diff_type, cx));
+
+        let workspace = self.workspace.clone();
+        window
+            .spawn(cx, {
+                let workspace = workspace.clone();
+                async move |cx| {
+                    let diff_text = diff_receiver.await??;
+                    anyhow::ensure!(!diff_text.is_empty(), "No tracked changes to review");
+
+                    let Some(workspace) = workspace.upgrade() else {
+                        return anyhow::Ok(());
+                    };
+                    cx.update(|window, cx| {
+                        let focus_handle =
+                            workspace.read_with(cx, |workspace, cx| workspace.focus_handle(cx));
+                        // Dispatching from this workspace's own focus handle
+                        // keeps the patch out of another workspace that became
+                        // active while git produced it. The listener updates
+                        // the workspace, so this must not run inside a
+                        // workspace update.
+                        focus_handle.dispatch_action(
+                            &agent_actions::ReviewDiff {
+                                diff_text: diff_text.into(),
+                                diff_base,
+                            },
+                            window,
+                            cx,
+                        );
+                    })?;
+
+                    anyhow::Ok(())
+                }
+            })
+            .detach_and_notify_err(workspace, window, cx);
+    }
+
     pub fn calculate_changed_lines(&self, cx: &App) -> (u32, u32) {
         self.diff.read(cx).calculate_changed_lines(cx)
     }
@@ -607,8 +686,11 @@ impl Item for ProjectDiff {
 }
 
 impl Render for ProjectDiff {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().child(self.diff.clone())
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .on_action(cx.listener(Self::review_diff))
+            .child(self.diff.clone())
     }
 }
 
@@ -845,6 +927,9 @@ impl Render for ProjectDiffToolbar {
         let is_multibuffer_empty = project_diff.read(cx).multibuffer(cx).read(cx).is_empty();
         let diff_base = project_diff.read(cx).diff_base(cx).clone();
 
+        let is_ai_enabled = AgentSettings::get_global(cx).enabled(cx);
+        let show_review_button = !is_multibuffer_empty && is_ai_enabled;
+
         let stage_all_button_width = rems(5.);
 
         h_flex()
@@ -993,6 +1078,29 @@ impl Render for ProjectDiffToolbar {
                         this.dispatch_action(&Commit, window, cx);
                     })),
             )
+            .when(show_review_button, |this| {
+                let focus_handle = focus_handle.clone();
+                this.child(Divider::vertical()).child(
+                    Button::new("review-diff", "Review Diff")
+                        .start_icon(
+                            Icon::new(IconName::ZedAssistant)
+                                .size(IconSize::Small)
+                                .color(Color::Muted),
+                        )
+                        .tooltip(move |_, cx| {
+                            Tooltip::with_meta_in(
+                                "Review Diff",
+                                Some(&ReviewDiff),
+                                "Send the saved, tracked changes in this diff for your last agent to review.",
+                                &focus_handle,
+                                cx,
+                            )
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.dispatch_action(&ReviewDiff, window, cx);
+                        })),
+                )
+            })
             .when(review_count > 0, |el| {
                 el.child(Divider::vertical()).child(
                     render_send_review_to_agent_button(review_count, &focus_handle).on_click(

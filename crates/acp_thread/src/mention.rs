@@ -65,7 +65,12 @@ pub enum MentionUri {
         line_count: u32,
     },
     GitDiff {
+        /// The ref the diff is computed against. Unused when `diff_base` is set.
         base_ref: String,
+        /// A working-tree diff base. `None` means the merge-base diff against
+        /// `base_ref`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diff_base: Option<GitDiffBase>,
     },
     MergeConflict {
         file_path: String,
@@ -75,6 +80,37 @@ pub enum MentionUri {
         source: String,
         skill_file_path: PathBuf,
     },
+}
+
+/// A working-tree diff base that a [`MentionUri::GitDiff`] can refer to
+/// instead of a merge base.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum GitDiffBase {
+    /// `git diff HEAD`
+    Uncommitted,
+    /// `git diff --staged`
+    Staged,
+    /// `git diff`
+    Unstaged,
+}
+
+impl GitDiffBase {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Uncommitted => "uncommitted",
+            Self::Staged => "staged",
+            Self::Unstaged => "unstaged",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Uncommitted => "Uncommitted",
+            Self::Staged => "Staged",
+            Self::Unstaged => "Unstaged",
+        }
+    }
 }
 
 impl MentionUri {
@@ -234,9 +270,28 @@ impl MentionUri {
                         .unwrap_or(0);
                     Ok(Self::TerminalSelection { line_count })
                 } else if path.starts_with("/agent/git-diff") {
-                    let base_ref =
-                        single_query_param(&url, "base")?.unwrap_or_else(|| "main".to_string());
-                    Ok(Self::GitDiff { base_ref })
+                    let (base_ref, diff_base) =
+                        if url.query_pairs().any(|(key, _)| key == "diff_base") {
+                            let value = single_query_param(&url, "diff_base")?
+                                .context("missing git diff base")?;
+                            let diff_base = [
+                                GitDiffBase::Uncommitted,
+                                GitDiffBase::Staged,
+                                GitDiffBase::Unstaged,
+                            ]
+                            .into_iter()
+                            .find(|candidate| candidate.as_str() == value.as_str())
+                            .context("invalid git diff base")?;
+                            (String::new(), Some(diff_base))
+                        } else {
+                            let base_ref = single_query_param(&url, "base")?
+                                .unwrap_or_else(|| "main".to_string());
+                            (base_ref, None)
+                        };
+                    Ok(Self::GitDiff {
+                        base_ref,
+                        diff_base,
+                    })
                 } else if path.starts_with("/agent/merge-conflict") {
                     let file_path = single_query_param(&url, "path")?.unwrap_or_default();
                     Ok(Self::MergeConflict { file_path })
@@ -352,7 +407,13 @@ impl MentionUri {
                     format!("Terminal ({} lines)", line_count)
                 }
             }
-            MentionUri::GitDiff { base_ref } => format!("Branch Diff ({})", base_ref),
+            MentionUri::GitDiff {
+                base_ref,
+                diff_base,
+            } => match diff_base {
+                None => format!("Branch Diff ({})", base_ref),
+                Some(diff_base) => format!("{} Changes", diff_base.label()),
+            },
             MentionUri::MergeConflict { file_path } => {
                 let name = Path::new(file_path)
                     .file_name()
@@ -560,9 +621,20 @@ impl MentionUri {
                     .append_pair("lines", &line_count.to_string());
                 url
             }
-            MentionUri::GitDiff { base_ref } => {
+            MentionUri::GitDiff {
+                base_ref,
+                diff_base,
+            } => {
                 let mut url = Url::parse("zed:///agent/git-diff").unwrap();
-                url.query_pairs_mut().append_pair("base", base_ref);
+                match diff_base {
+                    Some(diff_base) => {
+                        url.query_pairs_mut()
+                            .append_pair("diff_base", diff_base.as_str());
+                    }
+                    None => {
+                        url.query_pairs_mut().append_pair("base", base_ref);
+                    }
+                }
                 url
             }
             MentionUri::MergeConflict { file_path } => {

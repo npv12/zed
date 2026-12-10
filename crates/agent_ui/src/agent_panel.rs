@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use acp_thread::{AcpThread, AcpThreadEvent, MentionUri, line_range_suffix};
+use acp_thread::{AcpThread, AcpThreadEvent, GitDiffBase, MentionUri, line_range_suffix};
 use agent::{ContextServerRegistry, SharedThread, ThreadStore};
 use agent_client_protocol::v2::schema as acp_v2;
 use agent_servers::AgentServer;
@@ -27,7 +27,7 @@ use zed_actions::{
     agent::{
         AddSelectionToThread, ConflictContent, LogoutAgent, OpenSettings, ReauthenticateAgent,
         ResetAgentZoom, ResetOnboarding, ResolveConflictedFilesWithAgent,
-        ResolveConflictsWithAgent, ReviewBranchDiff, SelectAgent,
+        ResolveConflictsWithAgent, ReviewBranchDiff, ReviewDiff, ReviewDiffBase, SelectAgent,
     },
     assistant::{
         FocusAgent, ManageSkills, OpenGlobalAgentsMdRules, OpenProjectAgentsMdRules, Toggle,
@@ -468,6 +468,52 @@ struct SerializedActiveThread {
     work_dirs: Option<SerializedPathList>,
 }
 
+fn start_diff_review(
+    workspace: &mut Workspace,
+    prompt: &str,
+    diff_text: String,
+    mention_uri: MentionUri,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    // The diff is fetched asynchronously, so the agent may have been disabled
+    // since the review was requested.
+    if !AgentSettings::get_global(cx).enabled(cx) {
+        return;
+    }
+    let Some(panel) = workspace.panel::<AgentPanel>(cx) else {
+        return;
+    };
+
+    let content_blocks = vec![
+        acp_v2::ContentBlock::Text(acp_v2::TextContent::new(prompt.to_string())),
+        acp_v2::ContentBlock::Resource(acp_v2::EmbeddedResource::new(
+            acp_v2::EmbeddedResourceResource::TextResourceContents(
+                acp_v2::TextResourceContents::new(diff_text, mention_uri.to_uri().to_string()),
+            ),
+        )),
+    ];
+
+    workspace.focus_panel::<AgentPanel>(window, cx);
+
+    panel.update(cx, |panel, cx| {
+        panel.external_thread(
+            None,
+            None,
+            None,
+            None,
+            Some(AgentInitialContent::ContentBlock {
+                blocks: content_blocks,
+                auto_submit: true,
+            }),
+            true,
+            AgentThreadSource::GitPanel,
+            window,
+            cx,
+        );
+    });
+}
+
 pub fn init(cx: &mut App) {
     cx.observe_new(
         |workspace: &mut Workspace, _window, _cx: &mut Context<Workspace>| {
@@ -638,49 +684,37 @@ pub fn init(cx: &mut App) {
                     }
                 })
                 .register_action(|workspace, action: &ReviewBranchDiff, window, cx| {
-                    let Some(panel) = workspace.panel::<AgentPanel>(cx) else {
-                        return;
+                    start_diff_review(
+                        workspace,
+                        "Please review this branch diff carefully. Point out any issues, \
+                         potential bugs, or improvement opportunities you find.\n\n",
+                        action.diff_text.to_string(),
+                        MentionUri::GitDiff {
+                            base_ref: action.base_ref.to_string(),
+                            diff_base: None,
+                        },
+                        window,
+                        cx,
+                    );
+                })
+                .register_action(|workspace, action: &ReviewDiff, window, cx| {
+                    let diff_base = match action.diff_base {
+                        ReviewDiffBase::Uncommitted => GitDiffBase::Uncommitted,
+                        ReviewDiffBase::Staged => GitDiffBase::Staged,
+                        ReviewDiffBase::Unstaged => GitDiffBase::Unstaged,
                     };
-
-                    let mention_uri = MentionUri::GitDiff {
-                        base_ref: action.base_ref.to_string(),
-                    };
-                    let diff_uri = mention_uri.to_uri().to_string();
-
-                    let content_blocks = vec![
-                        acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
-                            "Please review this branch diff carefully. Point out any issues, \
-                             potential bugs, or improvement opportunities you find.\n\n"
-                                .to_string(),
-                        )),
-                        acp_v2::ContentBlock::Resource(acp_v2::EmbeddedResource::new(
-                            acp_v2::EmbeddedResourceResource::TextResourceContents(
-                                acp_v2::TextResourceContents::new(
-                                    action.diff_text.to_string(),
-                                    diff_uri,
-                                ),
-                            ),
-                        )),
-                    ];
-
-                    workspace.focus_panel::<AgentPanel>(window, cx);
-
-                    panel.update(cx, |panel, cx| {
-                        panel.external_thread(
-                            None,
-                            None,
-                            None,
-                            None,
-                            Some(AgentInitialContent::ContentBlock {
-                                blocks: content_blocks,
-                                auto_submit: true,
-                            }),
-                            true,
-                            AgentThreadSource::GitPanel,
-                            window,
-                            cx,
-                        );
-                    });
+                    start_diff_review(
+                        workspace,
+                        "Please review this diff carefully. Point out any issues, potential \
+                         bugs, or improvement opportunities you find.\n\n",
+                        action.diff_text.to_string(),
+                        MentionUri::GitDiff {
+                            base_ref: String::new(),
+                            diff_base: Some(diff_base),
+                        },
+                        window,
+                        cx,
+                    );
                 })
                 .register_action(
                     |workspace, action: &ResolveConflictsWithAgent, window, cx| {

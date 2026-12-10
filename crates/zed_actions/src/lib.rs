@@ -585,7 +585,7 @@ pub mod settings_profile_selector {
 pub mod agent {
     use gpui::{Action, SharedString, actions};
     use schemars::JsonSchema;
-    use serde::Deserialize;
+    use serde::{Deserialize, Serialize};
 
     actions!(
         agent,
@@ -636,6 +636,29 @@ pub mod agent {
         pub diff_text: SharedString,
         /// The base ref that the diff was computed against (e.g. "main").
         pub base_ref: SharedString,
+    }
+
+    /// Opens a new agent thread with the provided working-tree diff for review.
+    #[derive(Clone, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = agent)]
+    #[serde(deny_unknown_fields)]
+    pub struct ReviewDiff {
+        /// The full text of the diff to review.
+        pub diff_text: SharedString,
+        /// The working-tree diff that `diff_text` was computed from.
+        pub diff_base: ReviewDiffBase,
+    }
+
+    /// The working-tree diff carried by a [`ReviewDiff`] action.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ReviewDiffBase {
+        /// All uncommitted changes (`git diff HEAD`).
+        Uncommitted,
+        /// Staged changes (`git diff --staged`).
+        Staged,
+        /// Unstaged changes (`git diff`).
+        Unstaged,
     }
 
     /// A single merge conflict region extracted from a file.
